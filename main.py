@@ -7,6 +7,7 @@ import struct
 import subprocess
 import threading
 import time
+import urllib.parse
 import uuid
 import wave
 from pathlib import Path
@@ -56,7 +57,149 @@ class ProjectRequest(BaseModel):
         return self.include_song
 
 
-def _mood_palette(mood: str, is_chorus: bool = False):
+def _normalize_lang(lang: str) -> str:
+    l = (lang or "en").lower()
+    if "te" in l or "తెలుగు" in l or "telugu" in l:
+        return "te"
+    if "bi" in l or "mix" in l:
+        return "bi"
+    return "en"
+
+
+def _voice_for_lang(lang: str) -> str:
+    return "te-IN-ShrutiNeural" if lang == "te" else "en-US-AriaNeural"
+
+
+def _set_status(proj: Dict[str, Any], pct: int, step_text: str, status: Optional[str] = None):
+    proj["progress"] = pct
+    proj["progress_pct"] = pct
+    proj["percent"] = pct
+    proj["current_step"] = step_text
+    proj["stage"] = step_text
+    proj["message"] = step_text
+    if status:
+        proj["status"] = status
+
+
+def _extract_json_object_or_array(text: str):
+    text = (text or "").strip()
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+    m = re.search(r"(\[.*\]|\{.*\})", text, flags=re.S)
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(0))
+    except Exception:
+        return None
+
+
+def _generate_scenes_with_gemini(
+    story_prompt: str,
+    lang: str,
+    style: str,
+    mood: str,
+    scene_count: int,
+    include_song: bool,
+    proj: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        proj["logs"].append("GEMINI_API_KEY missing in Render Environment!")
+        return _fallback_scenes(story_prompt, lang, style, scene_count, include_song)
+
+    lang_instruction = (
+        "Write every 'narration' field strictly in natural, emotional Telugu script (తెలుగు). Keep 'image_prompt' in English."
+        if lang == "te"
+        else "Write 'narration' in natural Telugu + English mix. Keep 'image_prompt' in English."
+        if lang == "bi"
+        else "Write both 'narration' and 'image_prompt' in vivid English."
+    )
+    song_note = (
+        f"Make scenes {scene_count // 3} and {(2 * scene_count) // 3} poetic song chorus moments (is_chorus: true)."
+        if include_song
+        else "Set is_chorus: false for all scenes."
+    )
+
+    prompt = (
+        f"Write a rich, continuous {scene_count}-scene animated story based on: {story_prompt}\n"
+        f"Visual style: {style}. Mood: {mood}.\n"
+        f"{lang_instruction} {song_note}\n"
+        "Every single scene MUST advance the plot with DIFFERENT events, emotions, and visuals. Never repeat sentences.\n"
+        "Define a consistent main character description and include it briefly in each 'image_prompt' so all images look like the same movie.\n"
+        f"Return ONLY valid JSON: an array of exactly {scene_count} objects with keys:\n"
+        '[{"index": 1, "narration": "1-2 short spoken sentences (~8s)", "image_prompt": "Detailed cinematic English visual prompt with consistent character description, lighting, camera angle", "is_chorus": false}]'
+    )
+
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.9,
+            "maxOutputTokens": 8192,
+            "responseMimeType": "application/json",
+        },
+    }
+
+    last_err = ""
+    for model in ("gemini-2.5-flash", "gemini-2.0-flash"):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        try:
+            with httpx.Client(timeout=60.0) as client:
+                r = client.post(url, json=payload)
+                if r.status_code != 200:
+                    last_err = f"{model} HTTP {r.status_code}: {r.text[:160]}"
+                    continue
+                body = r.json()
+                raw_text = body["candidates"][0]["content"]["parts"][0]["text"]
+                parsed = _extract_json_object_or_array(raw_text)
+                if isinstance(parsed, dict) and "scenes" in parsed:
+                    parsed = parsed["scenes"]
+                if isinstance(parsed, list) and len(parsed) >= 3:
+                    out = []
+                    for i in range(scene_count):
+                        item = parsed[i] if i < len(parsed) else parsed[-1]
+                        out.append(
+                            {
+                                "index": i + 1,
+                                "narration": str(item.get("narration") or story_prompt).strip()[:240],
+                                "image_prompt": str(item.get("image_prompt") or f"{style}, {story_prompt}, scene {i+1}").strip()[:350],
+                                "is_chorus": bool(item.get("is_chorus", False)),
+                            }
+                        )
+                    proj["logs"].append(f"Story Architect created {scene_count} unique scenes via {model}.")
+                    return out
+                last_err = f"{model} returned invalid JSON structure"
+        except Exception as e:
+            last_err = f"{model} error: {e}"
+
+    proj["logs"].append(f"Gemini fallback triggered ({last_err}).")
+    return _fallback_scenes(story_prompt, lang, style, scene_count, include_song)
+
+
+def _fallback_scenes(story_prompt: str, lang: str, style: str, scene_count: int, include_song: bool) -> List[Dict[str, Any]]:
+    chorus_idx = {scene_count // 3, (2 * scene_count) // 3} if include_song else set()
+    scenes = []
+    for i in range(1, scene_count + 1):
+        is_chorus = i in chorus_idx
+        if lang == "te":
+            text = f"దృశ్యం {i}: {story_prompt}" if i == 1 else f"దృశ్యం {i}: కథలో కొత్త మలుపు తిరుగుతుంది, వెలుగు దారి చూపిస్తుంది."
+        else:
+            text = f"Scene {i}: {story_prompt}" if i == 1 else f"Scene {i}: A new turning point reveals glowing wonders ahead."
+        scenes.append(
+            {
+                "index": i,
+                "narration": text,
+                "image_prompt": f"{style}, cinematic scene {i}, {story_prompt}, dramatic lighting, ultra detailed, wide shot",
+                "is_chorus": is_chorus,
+            }
+        )
+    return scenes
+
+
+def _render_fallback_image(path: Path, idx: int, total_scenes: int, mood: str, is_chorus: bool):
+    w, h = 1280, 720
     m = (mood or "").lower()
     if "epic" in m:
         top, bot, accent = (14, 22, 48), (62, 24, 34), (255, 196, 84)
@@ -68,178 +211,50 @@ def _mood_palette(mood: str, is_chorus: bool = False):
         top, bot, accent = (12, 22, 42), (38, 28, 58), (255, 178, 102)
     if is_chorus:
         accent = (255, 220, 110)
-    return top, bot, accent
-
-
-def _normalize_lang(lang: str) -> str:
-    l = (lang or "en").lower()
-    if "te" in l or "తెలుగు" in l or "telugu" in l:
-        return "te"
-    if "bi" in l or "mix" in l:
-        return "bi"
-    return "en"
-
-
-def _voice_for_lang(lang: str) -> str:
-    if lang == "te":
-        return "te-IN-ShrutiNeural"
-    return "en-US-AriaNeural"
-
-
-def _extract_json_array(text: str) -> Optional[List[Dict[str, Any]]]:
-    try:
-        data = json.loads(text)
-        if isinstance(data, list):
-            return data
-    except Exception:
-        pass
-    m = re.search(r"\[.*\]", text, flags=re.S)
-    if not m:
-        return None
-    try:
-        data = json.loads(m.group(0))
-        return data if isinstance(data, list) else None
-    except Exception:
-        return None
-
-
-def _generate_scenes_with_gemini(
-    story_prompt: str, lang: str, style: str, mood: str, scene_count: int, include_song: bool
-) -> List[Dict[str, Any]]:
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        return _fallback_scenes(story_prompt, lang, scene_count, include_song)
-
-    lang_instruction = (
-        "Write all narration lines strictly in natural Telugu script (తెలుగు)."
-        if lang == "te"
-        else "Write all narration lines in natural bilingual English + Telugu mix."
-        if lang == "bi"
-        else "Write all narration lines in vivid, natural English."
-    )
-    song_note = (
-        f"Mark scenes around {scene_count // 3} and {(2 * scene_count) // 3} as is_chorus: true with poetic sung-style lyrics."
-        if include_song
-        else "Set is_chorus: false for all scenes."
-    )
-
-    system_prompt = (
-        f"Create exactly {scene_count} sequential story scenes for a {scene_count * 10}-second animated story video. "
-        f"Style: {style}. Mood: {mood}. Story idea: {story_prompt}\n"
-        f"{lang_instruction} {song_note}\n"
-        "Return ONLY a valid JSON array of objects, each with keys: "
-        '{"index": 1, "title": "Short English title", "narration": "1-2 short spoken sentences fitting ~8 seconds", "is_chorus": false}'
-    )
-
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
-    payload = {
-        "contents": [{"parts": [{"text": system_prompt}]}],
-        "generationConfig": {"temperature": 0.85, "maxOutputTokens": 4096},
-    }
-
-    try:
-        with httpx.Client(timeout=45.0) as client:
-            r = client.post(url, json=payload)
-            r.raise_for_status()
-            body = r.json()
-            raw_text = body["candidates"][0]["content"]["parts"][0]["text"]
-            parsed = _extract_json_array(raw_text)
-            if parsed and len(parsed) >= 5:
-                out = []
-                for i in range(scene_count):
-                    item = parsed[i] if i < len(parsed) else parsed[-1]
-                    out.append(
-                        {
-                            "index": i + 1,
-                            "title": str(item.get("title") or f"Scene {i + 1}")[:48],
-                            "narration": str(item.get("narration") or story_prompt)[:240],
-                            "is_chorus": bool(item.get("is_chorus", False)),
-                        }
-                    )
-                return out
-    except Exception:
-        pass
-
-    return _fallback_scenes(story_prompt, lang, scene_count, include_song)
-
-
-def _fallback_scenes(story_prompt: str, lang: str, scene_count: int, include_song: bool) -> List[Dict[str, Any]]:
-    chorus_idx = {scene_count // 3, (2 * scene_count) // 3} if include_song else set()
-    scenes = []
-    for i in range(1, scene_count + 1):
-        is_chorus = i in chorus_idx
-        if lang == "te":
-            text = (
-                f"దృశ్యం {i}: సంగీతం వెలుగుని నింపుతుంది, ఆకాశంలో ఆశలు ఎగురుతాయి."
-                if is_chorus
-                else f"దృశ్యం {i}: {story_prompt}"
-                if i == 1
-                else f"దృశ్యం {i}: ప్రయాణం ముందుకు సాగుతుంది, కొత్త రహస్యాలు బయటపడతాయి."
-            )
-        else:
-            text = (
-                f"Scene {i}: Music fills the night sky as hope rises like a glowing lantern."
-                if is_chorus
-                else f"Scene {i}: {story_prompt}"
-                if i == 1
-                else f"Scene {i}: The journey continues forward as ancient secrets awaken."
-            )
-        scenes.append(
-            {
-                "index": i,
-                "title": f"Chorus {i}" if is_chorus else f"Scene {i}",
-                "narration": text,
-                "is_chorus": is_chorus,
-            }
-        )
-    return scenes
-
-
-def _render_scene_image(path: Path, scene: Dict[str, Any], total_scenes: int, mood: str):
-    w, h = 1280, 720
-    idx = scene["index"]
-    is_chorus = scene.get("is_chorus", False)
-    top, bot, accent = _mood_palette(mood, is_chorus)
 
     img = Image.new("RGB", (w, h), top)
     draw = ImageDraw.Draw(img)
-
     for y in range(0, h, 4):
         t = y / h
-        r = int(top[0] + (bot[0] - top[0]) * t)
-        g = int(top[1] + (bot[1] - top[1]) * t)
-        b = int(top[2] + (bot[2] - top[2]) * t)
-        draw.rectangle([0, y, w, y + 4], fill=(r, g, b))
-
+        draw.rectangle(
+            [0, y, w, y + 4],
+            fill=(
+                int(top[0] + (bot[0] - top[0]) * t),
+                int(top[1] + (bot[1] - top[1]) * t),
+                int(top[2] + (bot[2] - top[2]) * t),
+            ),
+        )
     cx = int(w * (0.2 + 0.6 * ((idx - 1) / max(total_scenes - 1, 1))))
-    cy = int(h * (0.34 + 0.08 * math.sin(idx * 0.7)))
+    cy = int(h * 0.36)
     glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     gd = ImageDraw.Draw(glow)
-    max_r = 210 if is_chorus else 150
-    for rad in range(max_r, 15, -18):
-        alpha = int(12 + (max_r - rad) * 0.35)
-        gd.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], fill=(*accent, min(alpha, 120)))
-    glow = glow.filter(ImageFilter.GaussianBlur(18))
-    img = Image.alpha_composite(img.convert("RGBA"), glow).convert("RGB")
-    draw = ImageDraw.Draw(img)
-
-    for s in range(36):
-        sx = (idx * 97 + s * 173) % w
-        sy = (idx * 53 + s * 89) % int(h * 0.68)
-        sr = 1 if s % 3 else 2
-        draw.ellipse([sx - sr, sy - sr, sx + sr, sy + sr], fill=(235, 240, 255))
-
-    for layer, (base_y, amp, col) in enumerate(
-        [(520, 38, (22, 24, 42)), (575, 28, (14, 16, 30)), (630, 18, (8, 10, 20))]
-    ):
-        pts = [(0, h)]
-        for x in range(0, w + 40, 40):
-            yy = base_y + int(amp * math.sin(x * 0.004 + idx * 0.45 + layer * 1.4))
-            pts.append((x, yy))
-        pts.append((w, h))
-        draw.polygon(pts, fill=col)
-
+    for rad in range(180, 15, -20):
+        gd.ellipse([cx - rad, cy - rad, cx + rad, cy + rad], fill=(*accent, 55))
+    img = Image.alpha_composite(img.convert("RGBA"), glow.filter(ImageFilter.GaussianBlur(18))).convert("RGB")
     img.save(path, format="JPEG", quality=88)
+
+
+def _fetch_ai_scene_image(path: Path, scene: Dict[str, Any], total_scenes: int, style: str, mood: str, base_seed: int):
+    raw_prompt = f"{scene['image_prompt']}, {style} art style, {mood} mood, cinematic lighting, no text, no watermark"
+    encoded = urllib.parse.quote(raw_prompt[:380], safe="")
+    seed = base_seed + (scene["index"] * 17)
+    url = f"https://image.pollinations.ai/prompt/{encoded}?width=1280&height=720&nologo=true&seed={seed}"
+
+    for _ in range(2):
+        try:
+            with httpx.Client(timeout=28.0, follow_redirects=True) as client:
+                r = client.get(url)
+                if r.status_code == 200 and len(r.content) > 10000:
+                    path.write_bytes(r.content)
+                    # Normalize to clean RGB JPEG 1280x720 for FFmpeg stability
+                    im = Image.open(path).convert("RGB").resize((1280, 720))
+                    im.save(path, format="JPEG", quality=88)
+                    return True
+        except Exception:
+            time.sleep(1.0)
+
+    _render_fallback_image(path, scene["index"], total_scenes, mood, scene.get("is_chorus", False))
+    return False
 
 
 def _write_ambient_pad_wav(path: Path, duration_s: int, mood: str):
@@ -267,7 +282,7 @@ def _write_ambient_pad_wav(path: Path, duration_s: int, mood: str):
                 t = (offset + i) / sr
                 lfo = 0.72 + 0.28 * math.sin(2 * math.pi * 0.12 * t)
                 val = sum(math.sin(2 * math.pi * f * t) for f in freqs) / len(freqs)
-                sample = int(max(-1.0, min(1.0, val * 0.08 * lfo)) * 32767)
+                sample = int(max(-1.0, min(1.0, val * 0.07 * lfo)) * 32767)
                 frames.extend(struct.pack("<h", sample))
             wf.writeframes(bytes(frames))
 
@@ -289,7 +304,6 @@ def _build_voice_clip(scene: Dict[str, Any], voice: str, scene_dur: int, work_di
     idx = scene["index"]
     raw_mp3 = work_dir / f"voice_{idx:03d}.mp3"
     padded_wav = work_dir / f"voice_{idx:03d}.wav"
-
     try:
         asyncio.run(_tts_save(scene["narration"], voice, raw_mp3))
         if raw_mp3.exists() and raw_mp3.stat().st_size > 200:
@@ -308,7 +322,6 @@ def _build_voice_clip(scene: Dict[str, Any], voice: str, scene_dur: int, work_di
             return padded_wav
     except Exception:
         pass
-
     subprocess.run(
         [
             "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono",
@@ -336,14 +349,10 @@ def _run_pipeline(project_id: str, req: ProjectRequest):
         scene_count = max(3, total_dur // scene_dur)
         total_dur = scene_count * scene_dur
         voice = _voice_for_lang(lang)
+        base_seed = abs(hash(story)) % 100000
 
-        proj["progress"] = 10
-        proj["current_step"] = "Writing story script & lyrics..."
-        scenes = _generate_scenes_with_gemini(story, lang, req.style, req.mood, scene_count, req.get_include_song())
-        has_gemini = bool(os.getenv("GEMINI_API_KEY", "").strip())
-        proj["logs"].append(
-            f"Story Architect created {scene_count} scenes ({total_dur}s) via {'Gemini AI' if has_gemini else 'local fallback'}."
-        )
+        _set_status(proj, 8, "Writing unique story scenes with Gemini AI...")
+        scenes = _generate_scenes_with_gemini(story, lang, req.style, req.mood, scene_count, req.get_include_song(), proj)
 
         srt_lines = []
         for s in scenes:
@@ -352,12 +361,36 @@ def _run_pipeline(project_id: str, req: ProjectRequest):
             srt_lines.append(f"{s['index']}\n{_format_srt_time(start)} --> {_format_srt_time(end)}\n{s['narration']}\n")
         final_srt.write_text("\n".join(srt_lines), encoding="utf-8")
 
-        proj["progress"] = 28
-        proj["current_step"] = "Generating voiceover narration..."
-        voice_files = []
-        for s in scenes:
-            vf = _build_voice_clip(s, voice, scene_dur, work_dir)
-            voice_files.append(vf)
+        _set_status(proj, 22, "Generating AI artwork for scenes...")
+        ai_hits = 0
+        clip_files = []
+        for i, s in enumerate(scenes):
+            img_path = work_dir / f"scene_{s['index']:03d}.jpg"
+            clip_path = work_dir / f"clip_{s['index']:03d}.mp4"
+            if _fetch_ai_scene_image(img_path, s, scene_count, req.style, req.mood, base_seed):
+                ai_hits += 1
+
+            # Gentle Ken Burns zoom per scene (low RAM)
+            zoom_expr = "min(zoom+0.0012,1.15)" if (i % 2 == 0) else "if(eq(on,1),1.15,max(1.0,zoom-0.0012))"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-loop", "1", "-i", str(img_path),
+                    "-vf", f"zoompan=z='{zoom_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={scene_dur*12}:s=1280x720:fps=12,format=yuv420p",
+                    "-t", str(scene_dur),
+                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
+                    "-an", str(clip_path),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+            )
+            clip_files.append(clip_path)
+            _set_status(proj, 22 + int(40 * (i + 1) / scene_count), f"Rendering AI scene {i + 1}/{scene_count}...")
+
+        proj["logs"].append(f"Art Director generated {ai_hits}/{scene_count} AI images.")
+
+        _set_status(proj, 65, "Generating Telugu/English voiceover...")
+        voice_files = [_build_voice_clip(s, voice, scene_dur, work_dir) for s in scenes]
         voice_list = work_dir / "voices.txt"
         voice_list.write_text("\n".join(f"file '{p}'" for p in voice_files), encoding="utf-8")
         full_voice = work_dir / "full_voice.wav"
@@ -367,50 +400,46 @@ def _run_pipeline(project_id: str, req: ProjectRequest):
             stderr=subprocess.DEVNULL,
             check=True,
         )
-        proj["logs"].append(f"Voice Director synthesized {voice} narration.")
 
-        proj["progress"] = 50
-        proj["current_step"] = "Composing background music bed..."
+        _set_status(proj, 80, "Mixing background music & voiceover...")
         bgm_wav = work_dir / "bgm.wav"
         _write_ambient_pad_wav(bgm_wav, total_dur, req.mood)
-        mixed_wav = work_dir / "mixed.m4a"
+        mixed_m4a = work_dir / "mixed.m4a"
         subprocess.run(
             [
                 "ffmpeg", "-y",
                 "-i", str(full_voice),
                 "-i", str(bgm_wav),
-                "-filter_complex", "[0:a]volume=1.35[v];[1:a]volume=0.55[m];[v][m]amix=inputs=2:duration=first[a]",
+                "-filter_complex", "[0:a]volume=1.35[v];[1:a]volume=0.5[m];[v][m]amix=inputs=2:duration=first[a]",
                 "-map", "[a]",
                 "-c:a", "aac", "-b:a", "96k",
-                str(mixed_wav),
+                str(mixed_m4a),
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=True,
         )
-        proj["logs"].append(f"Music Director mixed {total_dur}s soundtrack + voiceover.")
 
-        proj["progress"] = 72
-        proj["current_step"] = "Rendering scene frames & Telugu subtitles..."
-        img_entries = []
-        for s in scenes:
-            img_path = work_dir / f"scene_{s['index']:03d}.jpg"
-            _render_scene_image(img_path, s, scene_count, req.mood)
-            img_entries.append(f"file '{img_path}'\nduration {scene_dur}")
-        img_entries.append(f"file '{work_dir / f'scene_{scene_count:03d}.jpg'}'")
-        img_list = work_dir / "images.txt"
-        img_list.write_text("\n".join(img_entries), encoding="utf-8")
+        _set_status(proj, 90, "Stitching final video with Telugu subtitles...")
+        clip_list = work_dir / "clips.txt"
+        clip_list.write_text("\n".join(f"file '{p}'" for p in clip_files), encoding="utf-8")
+        raw_video = work_dir / "raw_video.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(clip_list), "-c", "copy", str(raw_video)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=True,
+        )
 
         srt_escaped = str(final_srt).replace("\\", "\\\\").replace(":", "\\:")
         sub_style = "FontName=Noto Sans Telugu,FontSize=24,PrimaryColour=&H00FFFFFF,OutlineColour=&H00101020,Outline=2,Shadow=1,Alignment=2,MarginV=36"
-
         subprocess.run(
             [
                 "ffmpeg", "-y",
-                "-f", "concat", "-safe", "0", "-i", str(img_list),
-                "-i", str(mixed_wav),
-                "-vf", f"fps=12,format=yuv420p,subtitles='{srt_escaped}':force_style='{sub_style}'",
-                "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage", "-crf", "26",
+                "-i", str(raw_video),
+                "-i", str(mixed_m4a),
+                "-vf", f"subtitles='{srt_escaped}':force_style='{sub_style}'",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
                 "-c:a", "copy",
                 "-shortest",
                 str(final_mp4),
@@ -420,15 +449,12 @@ def _run_pipeline(project_id: str, req: ProjectRequest):
             check=True,
         )
 
-        proj["progress"] = 100
-        proj["status"] = "completed"
-        proj["current_step"] = f"Ready! {total_dur}s MP4 rendered."
         proj["video_file"] = final_mp4.name
         proj["logs"].append(f"FFmpeg finished {final_mp4.name}")
+        _set_status(proj, 100, f"Ready! {total_dur}s MP4 rendered.", status="completed")
     except Exception as e:
-        proj["status"] = "failed"
-        proj["current_step"] = f"Error: {e}"
         proj["logs"].append(f"Pipeline error: {e}")
+        _set_status(proj, 100, f"Error: {e}", status="failed")
 
 
 @app.get("/health")
@@ -444,14 +470,17 @@ def create_project(req: ProjectRequest):
         "project_id": project_id,
         "status": "running",
         "progress": 5,
+        "progress_pct": 5,
+        "percent": 5,
         "current_step": "Starting pipeline...",
+        "stage": "Starting pipeline...",
+        "message": "Starting pipeline...",
         "logs": ["Job queued on KathaFlow Render backend."],
         "download_url": f"/api/projects/{project_id}/download",
         "subtitles_url": f"/api/projects/{project_id}/subtitles",
         "created_at": time.time(),
     }
-    t = threading.Thread(target=_run_pipeline, args=(project_id, req), daemon=True)
-    t.start()
+    threading.Thread(target=_run_pipeline, args=(project_id, req), daemon=True).start()
     return PROJECTS[project_id]
 
 
